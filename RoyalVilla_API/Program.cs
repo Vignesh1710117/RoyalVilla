@@ -9,6 +9,7 @@ using Microsoft.OpenApi;
 using RoyalVilla.DTO;
 using RoyalVilla_API.Data;
 using RoyalVilla_API.Models;
+using RoyalVilla_API.MyBackGroundService;
 using RoyalVilla_API.Services;
 using RoyalVilla_API.Services.IServices;
 using Scalar.AspNetCore;
@@ -167,6 +168,7 @@ builder.Services.AddAutoMapper(o => {
     o.CreateMap<BookingGuestDTO, Guests>().ReverseMap();
     o.CreateMap<AddBookingGuestsDTO, BookingGuestDTO>().ReverseMap();
     o.CreateMap<AddBookingGuestsDTO, Guests>().ReverseMap();
+
 });
 
 builder.Services.AddScoped<IAuthService, AuthService>();
@@ -176,6 +178,17 @@ builder.Services.AddScoped<IBookVillaService, BookVillaService>();
 builder.Services.AddScoped<ISummaryHelper, SummaryHelper>();
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 builder.Services.AddScoped<IVerificationService, VerificationService>();
+builder.Services.AddSingleton<IKafkaProducer, KafkaProducerService>();
+builder.Services.AddScoped<IKafkaConsumer, KafkaConsumerService>();
+
+var kafkaEnabled = builder.Configuration
+    .GetValue<bool>("Kafka:Enabled");
+if(kafkaEnabled)
+{
+    builder.Services.AddHostedService<OutboxBackgroundService>();
+    builder.Services.AddHostedService<KafkaConsumerBackgroundService>();
+}
+
 
 
 var app = builder.Build();
