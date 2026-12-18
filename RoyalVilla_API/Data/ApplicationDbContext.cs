@@ -15,6 +15,8 @@ namespace RoyalVilla_API.Data
         public DbSet<BookVilla> BookVillas { get; set; }
         public DbSet<Guests> Guests { get; set; }
         public DbSet<Payment> Payments { get; set; }
+        public DbSet<OutboxMessage> OutboxMessages { get; set; }
+        public DbSet<ProcessedEvent> ProcessedEvents { get; set; }
 
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)

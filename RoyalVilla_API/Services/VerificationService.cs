@@ -1,4 +1,6 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using Azure;
+using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json;
 using Razorpay.Api;
 using RoyalVilla.DTO;
 using RoyalVilla_API.Data;
@@ -6,6 +8,7 @@ using RoyalVilla_API.Models;
 using RoyalVilla_API.Services.IServices;
 using System.Security.Cryptography;
 using System.Text;
+using Payment = RoyalVilla_API.Models.Payment;
 
 namespace RoyalVilla_API.Services
 {
@@ -15,12 +18,16 @@ namespace RoyalVilla_API.Services
         private readonly IConfiguration _configuration;
         private readonly ApplicationDbContext _db;
         private readonly ILogger<VerificationService> _logger;
+        private readonly IKafkaProducer _kafkaProducer;
+        private readonly IBookVillaService _bookVillaService;
 
-        public VerificationService(ApplicationDbContext db, IConfiguration configuration, ILogger<VerificationService> logger)
+        public VerificationService(ApplicationDbContext db, IConfiguration configuration, ILogger<VerificationService> logger, IKafkaProducer kafkaProducer, IBookVillaService bookVillaService)
         {
             _configuration = configuration;
             _db = db;
-            _logger = logger;   
+            _logger = logger;
+            _kafkaProducer = kafkaProducer;
+            _bookVillaService = bookVillaService;
         }
 
         private string GenerateSignature(string orderId, string paymentId, string secret)
@@ -84,9 +91,14 @@ namespace RoyalVilla_API.Services
 
         public async Task<bool> UpdatePaymentDB(PaymentVerificationRequestDTO request)
         {
-            var paymentDBData = await _db.Payments.FirstOrDefaultAsync(u => u.GatewayOrderId == request.RazorpayOrderId);
+            var paymentDBData = await _db.Payments
+                                    .Include(p => p.BookVilla)
+                                        .ThenInclude(b => b.villa)
+                                    .Include(p => p.BookVilla)
+                                        .ThenInclude(b => b.Guests)
+                                    .FirstOrDefaultAsync(u => u.GatewayOrderId == request.RazorpayOrderId);
 
-            if (paymentDBData == null)
+            if (paymentDBData is not Payment pay) // instead of paymentDBData == null
             {
                 _logger.LogError($"Payment record not found for RazorpayOrderId '{request.RazorpayOrderId}'.");
                 throw new InvalidOperationException("Payment record not found.");
@@ -151,16 +163,67 @@ namespace RoyalVilla_API.Services
                 _logger.LogError($"Payment has not been captured. Current status: {status}.");
                 throw new InvalidOperationException("Payment has not been captured.");
             }
+            await using var transaction = await _db.Database.BeginTransactionAsync();
 
-            paymentDBData.GatewayPaymentId = request.RazorpayPaymentId;
-            paymentDBData.PaymentStatus = "Success";
-            paymentDBData.UpdatedAt = DateTime.UtcNow;
+            try
+            {
+                // 1. Update payment
+                paymentDBData.GatewayPaymentId = request.RazorpayPaymentId;
+                paymentDBData.PaymentStatus = "Success";
+                paymentDBData.UpdatedAt = DateTime.UtcNow;
 
-            await _db.SaveChangesAsync();
+
+                // 2. Create Outbox message
+                var response = paymentDBData.BookVilla;
+
+
+                if (response == null)
+                {
+                    throw new InvalidOperationException("Booking record not found.");
+                }
+
+                var paymentMessageDTO = new PaymentMessageDTO
+                {
+                    BookingId = paymentDBData.bookVillaDId,
+                    Amount = checked((long)(paymentDBData.Amount * 100m)),
+                    Name = response.BookVillaId,
+                    CheckIn = response.checkIn,
+                    CheckOut = response.checkOut,
+                    NumberOfNights = response.NumberOfNights,
+                    Guests = response.Guests.Select(g => new BookingGuestDTO
+                    {
+                        firstName = g.firstName,
+                        lastName = g.lastName,
+                        age = g.age
+                    }).ToList()
+
+                };
+
+                var outlookMessages = new OutboxMessage
+                {
+                    bookingId = paymentDBData.bookVillaDId, // its Id not Guid
+                    Id = Guid.NewGuid(),
+                    status = "Pending",
+                    CreatedAt = DateTime.UtcNow,
+                    RetryCount = 0,
+                    EventType = "BookingConfirmed"
+                };
+                paymentMessageDTO.EventId = outlookMessages.Id; // Assign the generated Id to EventId
+                outlookMessages.payload = JsonConvert.SerializeObject(paymentMessageDTO); // Update payload with EventId
+                await _db.OutboxMessages.AddAsync(outlookMessages);
+                await _db.SaveChangesAsync();
+
+                // 4. Commit transaction
+                await transaction.CommitAsync();
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+
             _logger.LogInformation($"Payment record updated successfully for RazorpayOrderId '{request.RazorpayOrderId}' with Payment ID '{request.RazorpayPaymentId}'.");
             return true;
         }
-
-
     }
 }
