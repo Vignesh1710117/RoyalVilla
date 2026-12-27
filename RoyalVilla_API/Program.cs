@@ -189,7 +189,20 @@ if(kafkaEnabled)
     builder.Services.AddHostedService<KafkaConsumerBackgroundService>();
 }
 
+var RedisEnabled = builder.Configuration.GetValue<bool>("RedisConnection:Enabled");
 
+if(RedisEnabled)
+{
+    builder.Services.AddStackExchangeRedisCache(options =>
+    {
+        options.Configuration = builder.Configuration.GetConnectionString("Redis");
+        options.InstanceName = "royalvilla-redis";
+    });
+}
+else
+{
+    builder.Services.AddDistributedMemoryCache();
+}
 
 var app = builder.Build();
 app.UseExceptionHandler();
