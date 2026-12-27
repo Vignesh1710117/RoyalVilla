@@ -12,6 +12,9 @@ using RoyalVilla_API.Data;
 using Asp.Versioning;
 using System.Text;
 using RoyalVilla_API.Services.IServices;
+using Microsoft.Extensions.Caching.Distributed;
+using System.Text.Json;
+using StackExchange.Redis;
 
 namespace RoyalVilla_API.Controllers.v2
 {
@@ -26,18 +29,20 @@ namespace RoyalVilla_API.Controllers.v2
         private readonly IMapper _mapper;
         private readonly IImageService _imageService;
         private readonly ILogger<VillaController> _logger;
-        public VillaController(ApplicationDbContext dbContext, IMapper mapper, IImageService imageService, ILogger<VillaController> logger)
+        private readonly IDistributedCache _cache;
+        public VillaController(ApplicationDbContext dbContext, IMapper mapper, IImageService imageService, ILogger<VillaController> logger, IDistributedCache cache)
         {
             _db = dbContext;
             _mapper = mapper;
             _imageService = imageService;
             _logger = logger;
+            _cache = cache;
         }
 
         [HttpGet]
         //[Authorize]
         //[Route("/GetVillas")]
-        [ProducesResponseType(typeof(ApiResponse<IEnumerable<VillaDTO>>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ApiResponse<IEnumerable<VillaCacheResponse>>), StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status500InternalServerError)]
         public async Task<ActionResult<ApiResponse<IEnumerable<VillaDTO>>>> getVilla([FromQuery] string? filterby, [FromQuery] string? filterQuery,
             [FromQuery] string? sortBy, [FromQuery] string? sortOrder, [FromQuery] int page = 1, [FromQuery] int pageSize = 10, [FromQuery] bool? enablePagination = true)
@@ -46,8 +51,46 @@ namespace RoyalVilla_API.Controllers.v2
             if (pageSize < 1) pageSize = 10;
             if (pageSize > 100) pageSize = 100;
 
+            var cacheKey = $"VillaList:" +
+                $"filterby={filterby?.Trim().ToLowerInvariant() ?? "all"}:" +
+                $"filterQuery={filterQuery?.Trim().ToLowerInvariant() ?? "all"}:" +
+                $"sortBy={sortBy?.Trim().ToLowerInvariant() ?? "default"}:" +
+                $"sortOrder={sortOrder?.Trim().ToLowerInvariant() ?? "default"}:" +
+                (enablePagination == true
+                    ? $"page={page}:pageSize={pageSize}"
+                    : "pagination=disabled");
+
+
+            string? cacheData = null;
+            try
+            {
+                cacheData = await _cache.GetStringAsync(cacheKey);
+            }
+            catch (RedisException ex)
+            {
+                _logger.LogError($"Redis error occurred while retrieving villa list from cache: {ex.Message}");
+
+                // Optionally, you can return a specific error response or continue without caching
+            }
+
+            //private static readonly SemaphoreSlim _cacheLock = new SemaphoreSlim(1, 1); // Semaphore for cache locking
+
+            if (cacheData != null)
+            {
+                var cachedVillaList = JsonSerializer.Deserialize<VillaCacheResponse>(cacheData);
+
+                if (cachedVillaList != null)
+                {
+                    SetPaginationHeaders(cachedVillaList.CurrentPage, cachedVillaList.PageSize, cachedVillaList.TotalCount, cachedVillaList.TotalPages);
+
+                    var cacheHitResponse = ApiResponse<IEnumerable<VillaDTO>>.Ok(cachedVillaList.Villas, "Retrieved successfully from cache");
+                    return Ok(cacheHitResponse);
+                }
+            }
+
 
             var villaQuery = _db.Villa.AsQueryable();
+
 
             if (!string.IsNullOrEmpty(filterby) && !string.IsNullOrEmpty(filterQuery))
             {
@@ -114,8 +157,9 @@ namespace RoyalVilla_API.Controllers.v2
             {
                 villaQuery = villaQuery.OrderBy(x => x.Name);
             }
+
             var Villa = new List<Villa>();
-            if(enablePagination == true)
+            if (enablePagination == true)
             {
                 var skip = (page - 1) * pageSize;
 
@@ -130,13 +174,22 @@ namespace RoyalVilla_API.Controllers.v2
 
             var totalPages = (int)Math.Ceiling((double)totalCount / pageSize);
 
-            var dtoResponseVilla = _mapper.Map<List<VillaDTO>>(Villa);
+            var responsePageSize = enablePagination == true
+                ? pageSize
+                : totalCount;
 
+            var responseTotalPages = enablePagination == true
+                ? totalPages
+                : (totalCount > 0 ? 1 : 0);
+
+            var responseCurrentPage = enablePagination == true ? page : 1;
+
+            var dtoResponseVilla = _mapper.Map<List<VillaDTO>>(Villa);
 
             //
             var messageBuilder = new StringBuilder();
             messageBuilder.Append($"Successfully retrived {dtoResponseVilla.Count} ");
-            messageBuilder.Append($"page {page} of {totalPages}, {totalCount} total records");
+            messageBuilder.Append($"page {page} of {responseTotalPages}, {totalCount} total records");
             _logger.LogInformation($"Villa details retrieved successfully. Page: {page}, PageSize: {pageSize}, TotalCount: {totalCount}, TotalPages: {totalPages}");
 
 
@@ -152,15 +205,42 @@ namespace RoyalVilla_API.Controllers.v2
 
             //professional approach
 
-            Response.Headers.Append("X-pagination-CurrentPage", page.ToString());
-            Response.Headers.Append("X-pagination-PageSize", pageSize.ToString());
-            Response.Headers.Append("X-pagination-totalCount", totalCount.ToString());
-            Response.Headers.Append("X-pagination-totalPage", totalPages.ToString());
+            SetPaginationHeaders(responseCurrentPage, responsePageSize, totalCount, responseTotalPages);
 
+            try
+            {
+                await _cache.SetStringAsync(cacheKey, JsonSerializer.Serialize(new VillaCacheResponse
+                {
+                    Villas = dtoResponseVilla,
+                    TotalCount = totalCount,
+                    TotalPages = responseTotalPages,
+                    CurrentPage = responseCurrentPage,
+                    PageSize = responsePageSize
+                }), new DistributedCacheEntryOptions
+                {
+                    AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5)
+                });
+            }
+            catch(RedisException ex)
+            {
+                _logger.LogError(ex,"Unable to store villa list in Redis.");
+            }
+           
 
             var response = ApiResponse<IEnumerable<VillaDTO>>.Ok(dtoResponseVilla, messageBuilder.ToString());
             _logger.LogInformation("Villa details retrieved successfully.");
             return Ok(response);
+        }
+        
+        
+        //helper
+        private void SetPaginationHeaders(int currentPage,int pageSize,int totalCount,int totalPages)
+        {
+
+            Response.Headers.Append("X-pagination-CurrentPage", currentPage.ToString());
+            Response.Headers.Append("X-pagination-PageSize", pageSize.ToString());
+            Response.Headers.Append("X-pagination-totalCount", totalCount.ToString());
+            Response.Headers.Append("X-pagination-totalPage", totalPages.ToString());
         }
 
         [HttpGet("{id:int}")]
@@ -184,12 +264,30 @@ namespace RoyalVilla_API.Controllers.v2
                 //return BadRequest("Enter a Id greater than O");
             }
 
+            var cacheKey = $"Villa_{id}";
+
+            var cacheData = _cache.GetString(cacheKey);
+
+            if (cacheData != null)
+            {
+                var cachedVilla = JsonSerializer.Deserialize<VillaDTO>(cacheData);
+                return Ok(ApiResponse<VillaDTO>.Ok(cachedVilla, "Retrieved successfully from cache"));
+            }
+
             var Villa = await _db.Villa.FirstOrDefaultAsync(x => x.Id == id);
 
             if (id == null)
             {
                 return NotFound(ApiResponse<object>.NotFound($"Villa with ID {id} is not found"));
             }
+
+            var JsonData = JsonSerializer.Serialize(_mapper.Map<VillaDTO>(Villa));
+             
+            await _cache.SetStringAsync(cacheKey, JsonData, new DistributedCacheEntryOptions
+            {
+                AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(5)
+            });
+
             var response = ApiResponse<VillaDTO>.Ok(_mapper.Map<VillaDTO>(Villa), "Retrived successfully");
 
             _logger.LogInformation("Villa details retrieved successfully for ID '{Id}'.", id);
@@ -277,59 +375,59 @@ namespace RoyalVilla_API.Controllers.v2
         public async Task<ActionResult<ApiResponse<VillaDTO>>> UpdateVilla(int id, [FromForm] VillaUpdateDTO villaUpdateDTO)
         {
 
-                if (villaUpdateDTO == null)
+            if (villaUpdateDTO == null)
+            {
+                _logger.LogError("Villa data is required for update.");
+                return BadRequest(ApiResponse<object>.BadRequest("Villa data is required"));
+            }
+
+            if (id != villaUpdateDTO.Id)
+            {
+                _logger.LogError("Villa Id in the URL does not match the villa ID in request body.");
+                return BadRequest(ApiResponse<object>.BadRequest("Villa Id in the URL does not match the villa ID in request body"));
+            }
+            if (villaUpdateDTO.Image != null && !_imageService.ValidateImage(villaUpdateDTO.Image))
+            {
+                _logger.LogError("Invalid image file format. Allowed formats are .jpg, .jpeg, .png.");
+                return BadRequest(ApiResponse<object>.BadRequest("Invalid image file. Allowed format .jpg, .jpeg, .png"));
+            }
+            var existingVilla = await _db.Villa.FirstOrDefaultAsync(x => x.Id == id);
+
+            if (existingVilla == null)
+            {
+                _logger.LogError("Villa with ID {Id} is not found.", id);
+                return NotFound(ApiResponse<object>.NotFound($"Villa with ID {id} is not found"));
+            }
+
+            var duplicateVilla = await _db.Villa.FirstOrDefaultAsync(u => u.Name.ToLower() == villaUpdateDTO.Name.ToLower() && u.Id != villaUpdateDTO.Id);
+
+            if (duplicateVilla != null)
+            {
+                _logger.LogError($"Villa with name '{villaUpdateDTO.Name}' already exists.");
+                return Conflict(ApiResponse<object>.Conflict($"Villa with name {villaUpdateDTO.Name} is already exist"));
+            }
+
+            var OldImageUrl = existingVilla.ImageUrl;
+
+            if (villaUpdateDTO.Image != null)
+            {
+                existingVilla.ImageUrl = await _imageService.UploadImageAsync(villaUpdateDTO.Image);
+                villaUpdateDTO.ImageUrl = existingVilla.ImageUrl;
+
+                if (!string.IsNullOrEmpty(OldImageUrl) && OldImageUrl != existingVilla.ImageUrl)
                 {
-                    _logger.LogError("Villa data is required for update.");
-                    return BadRequest(ApiResponse<object>.BadRequest("Villa data is required"));
+                    await _imageService.DeleteImageAsync(OldImageUrl);
                 }
+            }
 
-                if (id != villaUpdateDTO.Id)
-                {
-                    _logger.LogError("Villa Id in the URL does not match the villa ID in request body.");
-                    return BadRequest(ApiResponse<object>.BadRequest("Villa Id in the URL does not match the villa ID in request body"));
-                }
-                if (villaUpdateDTO.Image != null && !_imageService.ValidateImage(villaUpdateDTO.Image))
-                {
-                    _logger.LogError("Invalid image file format. Allowed formats are .jpg, .jpeg, .png.");
-                    return BadRequest(ApiResponse<object>.BadRequest("Invalid image file. Allowed format .jpg, .jpeg, .png"));
-                }
-                var existingVilla = await _db.Villa.FirstOrDefaultAsync(x => x.Id == id);
+            _mapper.Map(villaUpdateDTO, existingVilla); // take from villaDTO request to put in existingvilla
+            existingVilla.UpdatedDate = DateTime.Now;
 
-                if (existingVilla == null)
-                {
-                    _logger.LogError("Villa with ID {Id} is not found.", id);
-                    return NotFound(ApiResponse<object>.NotFound($"Villa with ID {id} is not found"));
-                }
+            await _db.SaveChangesAsync();
 
-                var duplicateVilla = await _db.Villa.FirstOrDefaultAsync(u => u.Name.ToLower() == villaUpdateDTO.Name.ToLower() && u.Id != villaUpdateDTO.Id);
-
-                if (duplicateVilla != null)
-                {
-                    _logger.LogError($"Villa with name '{villaUpdateDTO.Name}' already exists.");
-                    return Conflict(ApiResponse<object>.Conflict($"Villa with name {villaUpdateDTO.Name} is already exist"));
-                }
-
-                var OldImageUrl = existingVilla.ImageUrl;
-
-                if (villaUpdateDTO.Image != null)
-                {
-                    existingVilla.ImageUrl = await _imageService.UploadImageAsync(villaUpdateDTO.Image);
-                    villaUpdateDTO.ImageUrl = existingVilla.ImageUrl;
-
-                    if (!string.IsNullOrEmpty(OldImageUrl) && OldImageUrl != existingVilla.ImageUrl)
-                    {
-                        await _imageService.DeleteImageAsync(OldImageUrl);
-                    }
-                }
-
-                _mapper.Map(villaUpdateDTO, existingVilla); // take from villaDTO request to put in existingvilla
-                existingVilla.UpdatedDate = DateTime.Now;
-
-                await _db.SaveChangesAsync();
-
-                var response = ApiResponse<VillaDTO>.Ok(_mapper.Map<VillaDTO>(existingVilla), "Villa updated successfully");
-                _logger.LogInformation("Villa updated successfully with ID '{Id}'.", existingVilla.Id);
-                return Ok(response);
+            var response = ApiResponse<VillaDTO>.Ok(_mapper.Map<VillaDTO>(existingVilla), "Villa updated successfully");
+            _logger.LogInformation("Villa updated successfully with ID '{Id}'.", existingVilla.Id);
+            return Ok(response);
         }
 
         [HttpDelete("{id:int}")]
